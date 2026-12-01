@@ -1439,7 +1439,8 @@ $("pick").onclick = () => {
   pickMode = !pickMode;
   $("pick").textContent = pickMode ? "✓ Listo" : "◎ Marcar articulaciones";
   $("pick").classList.toggle("primary", pickMode);
-  $("status").textContent = pickMode ? "Tocá sobre la imagen las articulaciones que querés evaluar (ámbar = se analiza). Tocá «Listo» al terminar." : `Evaluando ${sel.size} de ${ALL.length} métricas.`;
+  if (!editMode) canvas.style.touchAction = pickMode ? "none" : "";
+  $("status").textContent = pickMode ? "Tocá una articulación para elegir si se analiza (ámbar = se analiza). Para moverla a su lugar, arrastrala. Tocá «Listo» al terminar." : `Evaluando ${sel.size} de ${ALL.length} métricas.`;
   lastT = -1;
 };
 function box(lm) {
@@ -1906,6 +1907,27 @@ function refreshEditBtns() {
 }
 const canvasPt = e => { const r = canvas.getBoundingClientRect(); return { x: (e.clientX - r.left) / r.width * canvas.width, y: (e.clientY - r.top) / r.height * canvas.height }; };
 let autoTimer = null;
+// En «Marcar articulaciones»: tocar = elegir qué se analiza; arrastrar un punto = corregir su posición
+let pickDrag = null;
+canvas.addEventListener("pointerdown", e => {
+  if (!pickMode || !lastFrameData) return;
+  const c = canvasPt(e); let best = null, bd = Infinity;
+  for (const h of jointHits) { if (typeof h.l !== "number") continue; const d = Math.hypot(h.x - c.x, h.y - c.y); if (d < bd) { bd = d; best = h; } }
+  if (best && bd < Math.max(40, canvas.width * .07)) { pickDrag = { l: best.l, sx: c.x, sy: c.y, ox: best.x - c.x, oy: best.y - c.y, id: e.pointerId }; canvas.style.touchAction = "none"; }
+});
+canvas.addEventListener("pointermove", e => {
+  if (!pickDrag || !pickMode) return;
+  const c = canvasPt(e);
+  if (Math.hypot(c.x - pickDrag.sx, c.y - pickDrag.sy) < Math.max(10, canvas.width * 0.012)) return;
+  const pd = pickDrag; pickDrag = null; swipeAt = performance.now();
+  $("edit").click();                                    // pasa a «Corregir puntos» (sale de marcado y pausa el video)
+  dragPt = { i: pd.l, ox: pd.ox, oy: pd.oy }; lastDragged = pd.l;
+  try { canvas.setPointerCapture(pd.id); } catch {}
+  canvas.classList.add("dragging");
+  setEdit(pd.l, { x: Math.min(1, Math.max(0, (c.x + pd.ox) / canvas.width)), y: Math.min(1, Math.max(0, (c.y + pd.oy) / canvas.height)) }, true);
+  redrawOnly = true;
+});
+canvas.addEventListener("pointerup", () => { if (pickDrag) { pickDrag = null; if (pickMode) canvas.style.touchAction = ""; } });
 canvas.addEventListener("pointerdown", e => {
   if (autoTimer) { clearTimeout(autoTimer); autoTimer = null; }
   if (!editMode && !trackMode) return;
@@ -2541,7 +2563,7 @@ function frame(res) {
     const onJ = jOn(j);
     j.lm.filter(l => !far.includes(l) && (l === "trk" ? [23, 24].every(i => (lm[i].visibility ?? 1) >= 0.4 && lm[i].y <= 1.02) : (lm[l].visibility ?? 1) >= 0.4 && lm[l].y <= 1.02)).forEach((l, k) => {
       const p = l === "trk" ? trkP : P(l);
-      jointHits.push({ j, x: p.x, y: p.y });
+      jointHits.push({ j, l, x: p.x, y: p.y });
       if (pickMode) {
         const r = Math.max(14, fs * .75);
         ctx.beginPath(); ctx.arc(p.x, p.y, r, 0, 7);
@@ -6173,7 +6195,7 @@ $("goVbt").onclick = openVbt;
 
 
 // ---------- Aviso de versión nueva (para la app instalada en escritorio, iPhone o iPad) ----------
-const APP_VERSION = "16 nov 2026";
+const APP_VERSION = "1 dic 2026";
 $("verTxt").textContent = APP_VERSION;
 async function checkUpdate() {
   if (!/^https?:/.test(location.protocol)) return;
