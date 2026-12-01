@@ -150,6 +150,11 @@
   .chips{display:flex;gap:8px;overflow-x:auto;margin-bottom:12px;padding-bottom:2px}
   .chip{border:0;background:#E4E8EC;color:#556677;border-radius:999px;padding:8px 18px;font:600 15px Barlow,sans-serif;white-space:nowrap}
   .chip.on{background:#E3F4EA;color:#2F7D55}
+  #ptsBar{flex-basis:100%;display:flex;flex-wrap:wrap;gap:6px;align-items:center;padding:6px 0}
+  #ptsBar.hidden{display:none}
+  #ptsBar span{font:600 14px Barlow,sans-serif;opacity:.85;margin-right:4px}
+  #ptsBar button{border-radius:999px;padding:6px 12px;font-size:14px;opacity:.6}
+  #ptsBar button.on{opacity:1;background:#F2A33A;color:#1C232B;border-color:#F2A33A;font-weight:700}
   .card{background:#fff;border:1px solid #E1E6EA;border-radius:22px;padding:18px 20px;margin-bottom:14px;color:#34495E}
   .card h3{margin:0 0 8px;font:700 19px Barlow,sans-serif}
   .card p{color:#6B7B8A;margin:0 0 10px;line-height:1.5}
@@ -695,6 +700,7 @@
       <button id="track">🎯 Seguir puntos</button>
       <select id="trkStep" aria-label="Cuadros por segundo del video" title="Cuadros por segundo del video"><option value="30">30 fps</option><option value="60">60 fps</option><option value="120">120 fps</option><option value="240">240 fps</option></select>
       <button id="edit">✋ Corregir puntos</button><button id="editFrame" class="hidden">Quitar corrección del cuadro</button><button id="editClear" class="hidden">Borrar todas</button>
+      <div id="ptsBar" class="hidden"><span>Puntos a marcar:</span><button data-pt="auto">Según lo que se mide</button><button data-pt="head">Cabeza</button><button data-pt="sh">Hombro</button><button data-pt="el">Codo</button><button data-pt="wr">Muñeca</button><button data-pt="hip">Cadera</button><button data-pt="kn">Rodilla</button><button data-pt="an">Tobillo</button><button data-pt="ft">Pie</button></div>
       <button id="b3d">🧊 Vista 3D</button>
       <span class="note">Marcá una zona alrededor del atleta y se ignora a todo el que esté afuera.</span>
     </div>
@@ -1831,7 +1837,29 @@ const REQ = {
   hipFlex: [11, 23, 25, 12, 24, 26], hipAbd: [23, 24, 25, 26], knee: [23, 25, 27, 24, 26, 28],
   valgus: [23, 25, 27, 24, 26, 28], ankle: [25, 27, 31, 26, 28, 32]
 };
+// Puntos a marcar/corregir/seguir: «auto» = los que necesita lo que se mide; si no, los que elijas
+const PT_GROUPS = { head: [0, 7, 8], sh: [11, 12], el: [13, 14], wr: [15, 16], hip: [23, 24], kn: [25, 26], an: [27, 28], ft: [29, 30, 31, 32] };
+let PTS = null; try { const v = JSON.parse(localStorage.getItem("am_pts") || "null"); if (Array.isArray(v) && v.length) PTS = v; } catch {}
+function ptsRender() {
+  document.querySelectorAll("#ptsBar [data-pt]").forEach(b => b.classList.toggle("on", b.dataset.pt === "auto" ? !PTS : !!PTS && PTS.includes(b.dataset.pt)));
+}
+function ptsShow() { $("ptsBar").classList.toggle("hidden", !(editMode || trackMode)); ptsRender(); }
+document.querySelectorAll("#ptsBar [data-pt]").forEach(b => b.onclick = () => {
+  const k = b.dataset.pt;
+  if (k === "auto") PTS = null;
+  else { const s = new Set(PTS || []); s.has(k) ? s.delete(k) : s.add(k); PTS = s.size ? [...s] : null; }
+  try { localStorage.setItem("am_pts", JSON.stringify(PTS)); } catch {}
+  ptsRender();
+  if (trackMode) { TRK.ids = neededIds(); TRK.pts = {}; TRK.tpls = {}; TRK.score = {}; trkLoadAt(); }
+  redrawOnly = true;
+  $("status").textContent = PTS ? `Marcás: ${PTS.map(x => b.parentNode.querySelector(`[data-pt="${x}"]`).textContent.toLowerCase()).join(", ")}. Se recuerda para la próxima.` : "Se marcan los puntos que necesita lo que estás midiendo.";
+});
 function neededIds() {
+  if (PTS) {
+    const set = new Set(PTS.flatMap(k => PT_GROUPS[k] || [])), far = FAR[view] || [];
+    if (isProf()) set.delete(view === "L" ? 8 : 7);
+    return EDIT_IDS.filter(i => set.has(i) && !far.includes(i));
+  }
   const set = new Set();
   for (const id of sel) if (shown(id)) (REQ[id] || []).forEach(i => set.add(i));
   if (mode === "jump") [23, 24, 27, 28, 31, 32].forEach(i => set.add(i));
@@ -1957,7 +1985,7 @@ $("edit").onclick = () => {
   $("status").textContent = editMode
     ? "Arrastrá cada punto a su lugar. Usá ⏮ ⏭ para ir cuadro a cuadro. Corregí el despegue, el punto más alto y la caída: los cuadros del medio se completan solos."
     : `${EDITS.length} cuadro(s) corregido(s). Volvé atrás en el video y reproducilo para recalcular con las correcciones.`;
-  refreshEditBtns(); redrawOnly = true; if (!lastRes) lastT = -1;
+  refreshEditBtns(); ptsShow(); redrawOnly = true; if (!lastRes) lastT = -1;
 };
 $("editFrame").onclick = () => { const t = ekey(); EDITS = EDITS.filter(x => Math.abs(x.t - t) >= 0.002); refreshEditBtns(); redrawOnly = true; };
 $("editClear").onclick = () => { if (confirm("¿Borrar todas las correcciones manuales de este video?")) { EDITS = []; refreshEditBtns(); redrawOnly = true; } };
@@ -2165,7 +2193,7 @@ function setTrackMode(on) {
   $("track").classList.toggle("primary", on);
   canvas.classList.toggle("editing", on); canvas.style.touchAction = on ? "none" : "";
   $("editFrame").classList.toggle("hidden", !on && !editMode); $("editClear").classList.toggle("hidden", (!on && !editMode) || !EDITS.length);
-  redrawOnly = true; if (!lastRes) lastT = -1;
+  ptsShow(); redrawOnly = true; if (!lastRes) lastT = -1;
 }
 
 $("track").onclick = () => setTrackMode(!trackMode);
@@ -6195,7 +6223,7 @@ $("goVbt").onclick = openVbt;
 
 
 // ---------- Aviso de versión nueva (para la app instalada en escritorio, iPhone o iPad) ----------
-const APP_VERSION = "1 dic 2026";
+const APP_VERSION = "1 dic 2026 b";
 $("verTxt").textContent = APP_VERSION;
 async function checkUpdate() {
   if (!/^https?:/.test(location.protocol)) return;
