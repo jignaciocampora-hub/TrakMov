@@ -1069,7 +1069,70 @@ function filterPts(arr, tag, t) {
     F.last = q; return q;
   });
 }
-function resetSmooth() { for (const k in S) delete S[k]; FILT = {}; TRAIL = {}; }
+// ---------- Estabilizador de pose (antes del filtro) ----------
+// 1) Perfil: la pierna/brazo del lado filmado es siempre el más cercano a la cámara. Si el modelo invierte
+//    izquierda/derecha (muy común de costado), se corrige al instante usando la profundidad y la visibilidad.
+// 2) Frente/espalda: si las etiquetas izq/der se cruzan de un cuadro al otro, se mantiene la identidad por continuidad.
+// 3) Saltos imposibles: un punto que se teletransporta (más rápido que un movimiento humano) o que estira
+//    un segmento (muslo, pierna, brazo) más de lo posible se ignora unos cuadros y se usa su trayectoria.
+const ST = { prev: null, prevW: null, t: 0, len: {}, lenN: {}, hold: {}, vel: {}, flips: 0 };
+const STCH = { leg: [[23, 24], [25, 26], [27, 28], [29, 30], [31, 32]], arm: [[11, 12], [13, 14], [15, 16]] };
+const STSEG = [[23, 25], [25, 27], [24, 26], [26, 28], [11, 13], [13, 15], [12, 14], [14, 16], [27, 31], [28, 32]];
+const STIDS = [0, 7, 8, 11, 12, 13, 14, 15, 16, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32];
+function resetStab() { ST.prev = null; ST.prevW = null; ST.len = {}; ST.lenN = {}; ST.hold = {}; ST.vel = {}; }
+function swapChain(a, ch) { const b = a.slice(); for (const [l, r] of STCH[ch]) { b[l] = a[r]; b[r] = a[l]; } return b; }
+function stabilize(lm, wl, t, W, H) {
+  const dt = t - ST.t;
+  if (!ST.prev || dt <= 0 || dt > 0.4) { resetStab(); ST.prev = lm; ST.prevW = wl; ST.t = t; return [lm, wl]; }
+  const d2 = (a, b) => Math.hypot((a.x - b.x) * W, (a.y - b.y) * H);
+  const torso = Math.max(20, d2({ x: (ST.prev[11].x + ST.prev[12].x) / 2, y: (ST.prev[11].y + ST.prev[12].y) / 2 }, { x: (ST.prev[23].x + ST.prev[24].x) / 2, y: (ST.prev[23].y + ST.prev[24].y) / 2 }));
+  // --- identidad izquierda / derecha por cadena (piernas y brazos por separado)
+  for (const ch of ["leg", "arm"]) {
+    let doSwap = false, decided = false;
+    if (isProf()) {
+      // + = las etiquetas coinciden con el lado filmado
+      const s = view === "L" ? 1 : -1, P = STCH[ch].slice(1);
+      const dz = P.reduce((a, [l, r]) => a + (wl[r].z - wl[l].z), 0) / P.length;
+      const dv = P.reduce((a, [l, r]) => a + ((lm[l].visibility ?? 1) - (lm[r].visibility ?? 1)), 0) / P.length;
+      const d = s * (dz + 0.15 * dv);
+      if (Math.abs(d) > 0.05) { doSwap = d < 0; decided = true; }
+    }
+    if (!decided) {
+      const P = STCH[ch].slice(1);
+      const keep = P.reduce((a, [l, r]) => a + d2(lm[l], ST.prev[l]) + d2(lm[r], ST.prev[r]), 0);
+      const swp = P.reduce((a, [l, r]) => a + d2(lm[l], ST.prev[r]) + d2(lm[r], ST.prev[l]), 0);
+      doSwap = keep > torso * 0.15 && swp < keep * 0.5;
+    }
+    if (doSwap) { lm = swapChain(lm, ch); wl = swapChain(wl, ch); ST.flips++; }
+  }
+  // --- largo de segmentos (en metros, coordenadas del mundo)
+  const L3 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y, a.z - b.z);
+  const badSeg = new Set();
+  for (const [a, b] of STSEG) {
+    const k = a + "-" + b, l = L3(wl[a], wl[b]), ref = ST.len[k];
+    if (ref && (ST.lenN[k] || 0) >= 12 && Math.abs(l - ref) / ref > 0.35) badSeg.add(b);
+    else if (!ref || Math.abs(l - ref) / ref < 0.25) { ST.len[k] = ref ? ref * 0.95 + l * 0.05 : l; ST.lenN[k] = (ST.lenN[k] || 0) + 1; }
+  }
+  // --- velocidad imposible: más de ~14 largos de tronco por segundo (o 30% del tronco en un cuadro a 30 fps)
+  const outL = lm.slice(), outW = wl.slice(), lim = Math.max(torso * 0.3, torso * 14 * dt);
+  for (const i of STIDS) {
+    const p = lm[i], q = ST.prev[i], jump = d2(p, q);
+    const vPrev = ST.vel[i] || { x: 0, y: 0 };
+    if ((jump > lim || badSeg.has(i)) && (ST.hold[i] || 0) < 4) {
+      ST.hold[i] = (ST.hold[i] || 0) + 1;
+      // se sigue la trayectoria que traía (amortiguada) en lugar del salto
+      outL[i] = { ...q, x: q.x + vPrev.x * dt * 0.5, y: q.y + vPrev.y * dt * 0.5, visibility: Math.min(p.visibility ?? 1, 0.6) };
+      outW[i] = ST.prevW[i];
+      continue;
+    }
+    if ((ST.hold[i] || 0) >= 4) for (const [a, b] of STSEG) if (a === i || b === i) { delete ST.len[a + "-" + b]; delete ST.lenN[a + "-" + b]; }
+    ST.hold[i] = 0;
+    ST.vel[i] = { x: (p.x - q.x) / dt * 0.5 + vPrev.x * 0.5, y: (p.y - q.y) / dt * 0.5 + vPrev.y * 0.5 };
+  }
+  ST.prev = outL; ST.prevW = outW; ST.t = t;
+  return [outL, outW];
+}
+function resetSmooth() { for (const k in S) delete S[k]; FILT = {}; TRAIL = {}; resetStab(); }
 let TRAIL = {};
 const fmt = (m, v) => { const u = m.u ? " " + m.u : "°"; return !isFinite(v) ? "–" : m.s ? `${Math.abs(v).toFixed(m.u ? 1 : 0)}${u} ${v >= 0 ? m.s[0] : m.s[1]}` : `${v.toFixed(0)}${u}`; };
 const U = k => (MK[k] && MK[k].u) ? " " + MK[k].u : "°";
@@ -1253,7 +1316,7 @@ async function init(model) {
     catch (e2) { throw new Error("no se pudo iniciar el modelo de pose (" + (e2.message || e.message) + ")"); }
   }
 }
-let forceCPU = false, detectFails = 0;
+let forceCPU = false, detectFails = 0, liveModel = "full", detMs = 0, detN = 0;
 function stopStream() { if (stream) { stream.getTracks().forEach(t => t.stop()); stream = null; } }
 function resetAll() { reps = []; phase = "up"; cur = null; resetSmooth(); renderReps(); }
 function beginLoop(msg) {
@@ -1274,7 +1337,9 @@ async function startCamera() {
     await video.play();
     mirror = facing === "user";
     beginLoop("Cargando modelo de pose…");
-    await init(isMobile && !isIPad ? "lite" : "full");
+    // En vivo se usa el modelo «full» (más estable que «lite»); si el equipo no llega a ~14 cuadros por segundo, baja solo a «lite»
+    liveModel = "full"; detMs = 0; detN = 0;
+    await init(liveModel);
     $("status").textContent = "Analizando en vivo. Pedile el movimiento y tocá «Grabar evaluación» para registrarlo.";
   } catch (e) {
     $("status").textContent = "No se pudo iniciar la cámara: " + e.message;
@@ -1514,7 +1579,11 @@ function followRoi(lm) {
   const bh = y1 - y0, bw = Math.max(x1 - x0, bh * 0.45);
   const cx = (x0 + x1) / 2;
   const want = clamp01({ x: cx - bw * 0.85, y: y0 - bh * 0.3, w: bw * 1.7, h: bh * 1.45 });
-  const a = 0.25;
+  // el recorte se mantiene quieto mientras el atleta está cómodo adentro: si se mueve cada cuadro, el modelo pierde su seguimiento interno
+  const nearEdge = x0 < roi.x + roi.w * 0.1 || x1 > roi.x + roi.w * 0.9 || y0 < roi.y + roi.h * 0.06 || y1 > roi.y + roi.h * 0.97;
+  const sizeOff = want.h < roi.h * 0.7 || want.h > roi.h * 1.15 || want.w < roi.w * 0.6;
+  if (!nearEdge && !sizeOff) { roiLost = 0; return; }
+  const a = 0.5;
   roi = clamp01({ x: roi.x + (want.x - roi.x) * a, y: roi.y + (want.y - roi.y) * a, w: roi.w + (want.w - roi.w) * a, h: roi.h + (want.h - roi.h) * a });
   roiLost = 0;
 }
@@ -2507,7 +2576,13 @@ function loop() {
     if (procRunning) res = procLive;
     else if (PROC && fromFile) res = procAt(video.currentTime);
     else if (landmarker) {
-      try { res = detect(); detectFails = 0; }
+      try {
+        const t0 = performance.now(); res = detect(); detectFails = 0;
+        if (!fromFile && liveModel === "full") {
+          detMs = detN ? detMs * 0.9 + (performance.now() - t0) * 0.1 : performance.now() - t0;
+          if (++detN > 45 && detMs > 70) { liveModel = "lite"; init("lite").then(() => { resetSmooth(); $("status").textContent = "Este equipo va lento con el modelo preciso: se pasó al modelo rápido (los puntos pueden temblar un poco más)."; }).catch(() => {}); }
+        }
+      }
       catch (e) {
         if (++detectFails === 3 && !forceCPU) {
           forceCPU = true; const m = Object.keys(LMS).find(k => LMS[k] === landmarker); landmarker = null;
@@ -2550,6 +2625,10 @@ function frame(res) {
     // De espaldas, la izquierda del atleta queda a la izquierda de la imagen; se corrigen los lados si el modelo los invirtió
     if (lm[11].x > lm[12].x) { lm = swapLR(lm); wl = swapLR(wl); }
     wl = wl.map(p => ({ ...p, x: -p.x, z: -p.z }));   // se gira 180° para que "adelante" sea el frente del atleta
+  }
+  if (!(PROC && fromFile)) {
+    if (!res._stab || res._stabIdx !== idx) { res._stab = stabilize(lm, wl, nowT(), W, H); res._stabIdx = idx; }
+    [lm, wl] = res._stab;
   }
   const ed = fromFile ? editAt(ekey()) : {};
   const lmRaw = applyEdits(lm, wl, ed, W, H)[0], tF = nowT();
@@ -6223,7 +6302,7 @@ $("goVbt").onclick = openVbt;
 
 
 // ---------- Aviso de versión nueva (para la app instalada en escritorio, iPhone o iPad) ----------
-const APP_VERSION = "1 dic 2026 b";
+const APP_VERSION = "8 dic 2026";
 $("verTxt").textContent = APP_VERSION;
 async function checkUpdate() {
   if (!/^https?:/.test(location.protocol)) return;
