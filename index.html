@@ -2353,7 +2353,7 @@ function procBtn() { $("proc").textContent = procRunning ? "■ Cancelar procesa
 function procAt(t) {
   const i = Math.max(0, Math.min(PROC.n - 1, Math.round((t - PROC.t0) * PROC.fps)));
   const f = PROC.frames[i]; if (!f) return { landmarks: [], worldLandmarks: [] };
-  return { landmarks: [f.lm], worldLandmarks: [f.wl] };
+  return { landmarks: [f.lm], worldLandmarks: [f.wl], jumpLm: f.jc ? [f.jc] : null, jumpFine: f.jl ? [f.jl] : null };
 }
 function gaussSmooth(arr, ok, sigma) {
   // rellena huecos (cuadros dudosos) por interpolación y suaviza sin desfase
@@ -2369,6 +2369,39 @@ function gaussSmooth(arr, ok, sigma) {
   const out = new Array(n);
   for (let i = 0; i < n; i++) { let s1 = 0, s2 = 0; for (let k = -R; k <= R; k++) { const j = i + k; if (j < 0 || j >= n) continue; s1 += a[j] * w[k + R]; s2 += w[k + R]; } out[i] = s1 / s2; }
   return out;
+}
+// Butterworth pasa-bajos de fase cero: 2.º orden ida y vuelta = 4.º orden efectivo,
+// igual que scipy.signal.butter(2, fc/(fps/2)) + filtfilt(padlen=9). Estándar en biomecánica.
+function butterCoef(fc, fps) {
+  const wn = Math.min(fc, fps * 0.45) / (fps / 2), w = 4 * Math.tan(Math.PI * wn / 2), r2 = Math.SQRT2;
+  const D = 16 + 4 * r2 * w + w * w, g = w * w / D;
+  return { b: [g, 2 * g, g], a: [1, -(32 - 2 * w * w) / D, (16 - 4 * r2 * w + w * w) / D] };
+}
+function butterFiltfilt(x, c) {
+  const n = x.length, p = 9;
+  if (n <= p) return x.slice();
+  const { b, a } = c, ext = [];
+  for (let i = p; i >= 1; i--) ext.push(2 * x[0] - x[i]);
+  for (let i = 0; i < n; i++) ext.push(x[i]);
+  for (let i = n - 2; i >= n - 1 - p; i--) ext.push(2 * x[n - 1] - x[i]);
+  const B0 = b[1] - a[1] * b[0], B1 = b[2] - a[2] * b[0], z0 = (B0 + B1) / (1 + a[1] + a[2]), z1 = B1 - a[2] * z0;
+  const lf = (s) => { let s0 = z0 * s[0], s1 = z1 * s[0]; const y = new Array(s.length);
+    for (let i = 0; i < s.length; i++) { const xi = s[i], yi = b[0] * xi + s0; s0 = b[1] * xi + s1 - a[1] * yi; s1 = b[2] * xi - a[2] * yi; y[i] = yi; } return y; };
+  let y = lf(ext).reverse(); y = lf(y).reverse();
+  return y.slice(p, p + n);
+}
+function butterSmooth(arr, ok, fc, fps) {
+  // rellena huecos (cuadros dudosos) igual que gaussSmooth y después filtra sin desfase
+  const n = arr.length, a = arr.slice();
+  let last = -1;
+  for (let i = 0; i < n; i++) if (ok[i]) {
+    if (last >= 0 && i - last > 1) for (let j = last + 1; j < i; j++) a[j] = a[last] + (a[i] - a[last]) * (j - last) / (i - last);
+    else if (last < 0) for (let j = 0; j < i; j++) a[j] = a[i];
+    last = i;
+  }
+  if (last >= 0) for (let j = last + 1; j < n; j++) a[j] = a[last];
+  if (last < 0) return a;
+  return butterFiltfilt(a, butterCoef(fc, fps));
 }
 async function runProcessing() {
   if (!fromFile || !video.duration) return;
@@ -2394,9 +2427,11 @@ async function runProcessing() {
   }
   if (!procRunning) { $("status").textContent = "Procesamiento cancelado."; procBtn(); return; }
   procRunning = false;
-  // Suavizado sin desfase + relleno de cuadros dudosos
-  const n = raw.length, sigma = Math.max(0.8, fps / 30 * 1.0);
-  const frames = Array.from({ length: n }, () => ({ lm: [], wl: [] }));
+  // Suavizado sin desfase + relleno de cuadros dudosos: Butterworth 6 Hz (estándar en biomecánica).
+  // Para el salto se guardan aparte cadera y pies: con el suavizado fuerte de siempre (detecta el salto
+  // de forma robusta) y con un filtro liviano de 12 Hz (ubica el despegue y el aterrizaje sin alargar el vuelo).
+  const n = raw.length, sigma = Math.max(0.8, fps / 30 * 1.0), FC_ANG = 6, FC_JUMP = 12, JUMP_PTS = [23, 24, 27, 28, 29, 30, 31, 32];
+  const frames = Array.from({ length: n }, () => ({ lm: [], wl: [], jc: [], jl: [] }));
   for (let j = 0; j < 33; j++) {
     const ok = raw.map(r => !!r && r.lm[j].visibility > 0.5);
     // descarta saltos bruscos aislados (un cuadro que "se va" y vuelve)
@@ -2407,17 +2442,22 @@ async function runProcessing() {
     }
     const get = (f, k) => raw.map(r => r ? r[f][j][k] : 0);
     const okAny = raw.map(r => !!r);
-    const sx = gaussSmooth(get("lm", "x"), ok, sigma), sy = gaussSmooth(get("lm", "y"), ok, sigma), sz = gaussSmooth(get("lm", "z"), ok, sigma);
-    const wx = gaussSmooth(get("wl", "x"), okAny, sigma), wy = gaussSmooth(get("wl", "y"), okAny, sigma), wz = gaussSmooth(get("wl", "z"), okAny, sigma);
+    const sx = butterSmooth(get("lm", "x"), ok, FC_ANG, fps), sy = butterSmooth(get("lm", "y"), ok, FC_ANG, fps), sz = butterSmooth(get("lm", "z"), ok, FC_ANG, fps);
+    const wx = butterSmooth(get("wl", "x"), okAny, FC_ANG, fps), wy = butterSmooth(get("wl", "y"), okAny, FC_ANG, fps), wz = butterSmooth(get("wl", "z"), okAny, FC_ANG, fps);
+    const isJ = JUMP_PTS.includes(j);
+    const cx = isJ ? gaussSmooth(get("lm", "x"), ok, sigma) : null, cy = isJ ? gaussSmooth(get("lm", "y"), ok, sigma) : null;
+    const jx = isJ ? butterSmooth(get("lm", "x"), ok, FC_JUMP, fps) : null, jy = isJ ? butterSmooth(get("lm", "y"), ok, FC_JUMP, fps) : null;
     const anyOk = ok.some(Boolean);
     for (let i = 0; i < n; i++) {
       frames[i].lm[j] = { x: sx[i], y: sy[i], z: sz[i], visibility: anyOk ? Math.max(raw[i] ? raw[i].lm[j].visibility : 0, ok[i] ? 1 : 0.6) : 0 };
       frames[i].wl[j] = { x: wx[i], y: wy[i], z: wz[i] };
+      frames[i].jc[j] = isJ ? { ...frames[i].lm[j], x: cx[i], y: cy[i] } : frames[i].lm[j];
+      frames[i].jl[j] = isJ ? { ...frames[i].lm[j], x: jx[i], y: jy[i] } : frames[i].lm[j];
     }
   }
   PROC = { fps, t0: start, n, frames };
   procBtn(); resetSmooth(); resetJumpState(); resetAll();
-  $("status").textContent = `Video procesado: ${n} cuadros. Ahora los puntos quedan fijos en las articulaciones. Volvé al inicio y reproducilo (o grabá la evaluación) para medir.`;
+  $("status").textContent = `Video procesado: ${n} cuadros (filtro Butterworth ${FC_ANG} Hz; despegue y aterrizaje: ${FC_JUMP} Hz). Ahora los puntos quedan fijos en las articulaciones. Volvé al inicio y reproducilo (o grabá la evaluación) para medir.`;
   await seekTo(0); lastT = -1;
 }
 $("proc").onclick = runProcessing;
@@ -2621,9 +2661,10 @@ function frame(res) {
   const needLegs = mode !== "free" || [...sel].some(id => ["hipFlex", "hipAbd", "knee", "valgus", "ankle"].includes(id));
   const cutBot = needLegs && Math.max(lm[31].y, lm[32].y, lm[29].y, lm[30].y) > 0.99;
   if ((cutTop || cutBot) && !calibRun) $("status").textContent = cutTop ? "⚠ La cabeza queda fuera del video: los puntos pierden referencia. Filmá con más distancia o la cámara más atrás." : "⚠ Los pies quedan fuera del video: alejá la cámara.";
+  let swappedLR = false;
   if (view === "back") {
     // De espaldas, la izquierda del atleta queda a la izquierda de la imagen; se corrigen los lados si el modelo los invirtió
-    if (lm[11].x > lm[12].x) { lm = swapLR(lm); wl = swapLR(wl); }
+    if (lm[11].x > lm[12].x) { lm = swapLR(lm); wl = swapLR(wl); swappedLR = true; }
     wl = wl.map(p => ({ ...p, x: -p.x, z: -p.z }));   // se gira 180° para que "adelante" sea el frente del atleta
   }
   if (!(PROC && fromFile)) {
@@ -2637,6 +2678,15 @@ function frame(res) {
   update3d(wl);
   const P = i => ({ x: (mirror ? 1 - lm[i].x : lm[i].x) * W, y: lm[i].y * H });
   const Praw = i => ({ x: (mirror ? 1 - lmRaw[i].x : lmRaw[i].x) * W, y: lmRaw[i].y * H });
+  // Salto con video procesado: cadera y pies con su propio suavizado (los puntos corregidos a mano se respetan)
+  const jumpPts = arr => {
+    if (!(PROC && fromFile && arr && arr[idx])) return lmRaw;
+    const jl = swappedLR ? swapLR(arr[idx]) : arr[idx];
+    return lmRaw.map((p, i) => jl[i] && !ed[i] ? { ...p, x: jl[i].x, y: jl[i].y } : p);
+  };
+  const lmJump = jumpPts(res.jumpLm), lmFine = jumpPts(res.jumpFine);
+  const Pjump = i => ({ x: (mirror ? 1 - lmJump[i].x : lmJump[i].x) * W, y: lmJump[i].y * H });
+  const Pfine = i => ({ x: (mirror ? 1 - lmFine[i].x : lmFine[i].x) * W, y: lmFine[i].y * H });
 
   const raw = compute(lm, wl, P), adj = {}, v = {};
   for (const k of KEYS) { adj[k] = raw[k] - (MK[k].neu && neutral[k] ? neutral[k] : 0); v[k] = ema(k, adj[k]); }
@@ -2726,7 +2776,7 @@ function frame(res) {
 
   // Sentadilla
   if (mode === "squat" && !isRedraw) squat(v);
-  if (mode === "jump" && !isRedraw) jumpFrame(adj, lmRaw, wl, Praw);
+  if (mode === "jump" && !isRedraw) jumpFrame(adj, lmJump, wl, Pjump, Pfine);
 }
 
 // ---------- Sentadilla (reps) ----------
@@ -2831,7 +2881,8 @@ const cross = (a, b, level) => a.toeY === b.toeY ? b.t : a.t + (level - a.toeY) 
 function setJState(txt, c) { const e = $("jstate"); if (e.textContent !== txt) e.textContent = txt; e.className = "jstate " + (c || ""); }
 function resetJumpState() { JB = []; J = { state: "ground", ground: null, legPx: null }; setJState("Esperando salto…"); }
 
-function jumpFrame(v, lm, wl, P) {
+function jumpFrame(v, lm, wl, P, PF) {
+  PF = PF || P;
   const sd = view === "R" ? 1 : 0, nh = 23 + sd, na = 27 + sd, nt = 31 + sd;
   const need = both() ? [23, 24, 27, 28, 31, 32] : [nh, na, nt];
   if (!need.every(i => (lm[i].visibility ?? 1) > (both() ? 0.5 : 0.3))) {
@@ -2841,6 +2892,7 @@ function jumpFrame(v, lm, wl, P) {
   const t = nowT();
   const f = {
     t, toeY: both() ? Math.max(P(31).y, P(32).y) : P(nt).y,
+    toeYF: both() ? Math.max(PF(31).y, PF(32).y) : PF(nt).y,
     hipY: both() ? (P(23).y + P(24).y) / 2 : P(nh).y,
     pxLeg: both() ? (Math.hypot(P(23).x - P(27).x, P(23).y - P(27).y) + Math.hypot(P(24).x - P(28).x, P(24).y - P(28).y)) / 2 : Math.hypot(P(nh).x - P(na).x, P(nh).y - P(na).y),
     wLeg: both() ? (dist3(wl[23], wl[27]) + dist3(wl[24], wl[28])) / 2 : dist3(wl[nh], wl[na]),
@@ -2870,8 +2922,24 @@ function jumpFrame(v, lm, wl, P) {
   }
 }
 
+// Despegue y aterrizaje finos: desde la mitad del vuelo se recorre hacia atrás y hacia adelante la señal
+// de los pies con filtro liviano (12 Hz) hasta cruzar el mismo umbral. Solo se acepta si corre los
+// bordes hacia adentro del vuelo y no más de 80 ms (lo que alarga el suavizado fuerte).
+function refineFlight(off, land, lvl) {
+  const mid = (off + land) / 2, k = JB.findIndex(f => f.t >= mid);
+  if (k < 1 || !(JB[k].toeYF < lvl)) return { off, land };
+  let a = k; while (a > 0 && JB[a - 1].toeYF < lvl) a--;
+  let b = k; while (b < JB.length - 1 && JB[b + 1].toeYF < lvl) b++;
+  if (a < 1 || b >= JB.length - 1) return { off, land };
+  const x = (i, j) => JB[i].t + (lvl - JB[i].toeYF) / (JB[j].toeYF - JB[i].toeYF) * (JB[j].t - JB[i].t);
+  const o = x(a - 1, a), l = x(b, b + 1);
+  if (!(o >= off - 0.01 && o <= off + 0.08 && l <= land + 0.01 && l >= land - 0.08 && l > o)) return { off, land };
+  return { off: o, land: l };
+}
+
 function finalizeJump() {
-  const off = J.tOff, land = J.tLand, flight = land - off, jt = $("jtype").value;
+  const fine = refineFlight(J.tOff, J.tLand, J.ground - J.thr);
+  const off = fine.off, land = fine.land, flight = land - off, jt = $("jtype").value;
   if (!(flight > 0.12 && flight < 1.1)) { setJState("Movimiento descartado: no parece un salto", "warn"); return; }
   const pre = JB.filter(f => f.t >= off - 4 && f.t <= off), air = JB.filter(f => f.t > off && f.t < land), post = JB.filter(f => f.t >= land && f.t <= land + 0.6);
   if (pre.length < 5) { setJState("Faltan cuadros antes del salto: arrancá con la persona ya en cuadro", "warn"); return; }
